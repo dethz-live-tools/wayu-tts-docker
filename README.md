@@ -11,18 +11,26 @@ Local Thai–English text-to-speech using [wayu-ai/wayu-paxa-tts-edge](https://h
 Compose automatically reads `.env` in the project directory. For a fresh checkout, copy `.env.example` to `.env` first.
 
 ```dotenv
-TTS_HOST=127.0.0.1
 TTS_PORT=8000
+API_BEARER_TOKEN=replace-with-a-random-token-at-least-32-characters
 ```
 
-`TTS_HOST` controls the host interface and `TTS_PORT` controls the published port; the container always listens on port 8000. Keep the default host for local-only access. Setting `TTS_HOST=0.0.0.0` exposes the unauthenticated API to the network. `.env` is ignored by Git and excluded from the Docker build context. No new environment variables or API keys are required for the model.
+Generate a strong token and put it in `.env` as `API_BEARER_TOKEN` (minimum 32 characters):
+
+```sh
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+The token is passed to the container at runtime and is not baked into the image. Compose will refuse to start if it is missing. Keep `.env` private; it is ignored by Git and excluded from the Docker build context.
+
+The container listens on port 8000. Compose publishes it on **all host interfaces** (equivalent to `0.0.0.0`); `TTS_PORT` changes the host-side port. Protected endpoints require `Authorization: Bearer <token>`. `/health` remains unauthenticated for Docker health checks. This makes the playground reachable through the host's LAN IP and potentially other network interfaces; use HTTPS via a reverse proxy and restrict network access when exposing it beyond a trusted LAN.
 
 ```sh
 docker compose up --build -d
 docker compose logs -f tts-api
 ```
 
-Open http://localhost:8000 for the playground or http://localhost:8000/docs for the API documentation (with the default port). Rerun `up --build -d` after changing the configuration or code.
+Open http://localhost:8000 for the playground, or use `http://<host-ip>:8000` from another device on a reachable network. API docs are at `/docs`. Rerun `up --build -d` after changing the configuration or code.
 
 The image includes the **pretrained weights and all 12 voices**. No training is needed. Docker downloads the pinned Hugging Face checkpoint during **build**, not API startup, so the first build needs Internet access and may take several minutes. `prepare_model.py` verifies the downloaded files; the Dockerfile then runs a real Thai–English synthesis smoke test. Failed downloads or inference fail the build.
 
@@ -50,7 +58,7 @@ Stopping or recreating the container does not remove the pretrained weights: the
 
 ```sh
 docker build -t tts-api .
-docker run --rm --name tts-api -p 127.0.0.1:8000:8000 tts-api
+docker run --rm --name tts-api --env-file .env -p 8000:8000 tts-api
 ```
 
 uv is available inside the image. Dependencies are installed using `uv sync --locked` from `uv.lock`.
@@ -60,6 +68,7 @@ uv is available inside the image. Dependencies are installed using `uv sync --lo
 ```sh
 curl -X POST http://localhost:8000/api/tts \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $API_BEARER_TOKEN" \
   -d '{"text":"สวัสดีครับ วันนี้เรียก Grab ไปทำงาน","voice":"m_young_clear","speed":1.0}' \
   --output speech.wav
 ```
@@ -68,8 +77,10 @@ curl -X POST http://localhost:8000/api/tts \
 - `voice`: defaults to `f_young_clear`; must be one of the model's 12 fixed voices. Old Microsoft voice names are no longer accepted.
 - `speed`: from `0.5` to `2.0`, default `1.0`. Multiplies the voice's calibrated speaking rate.
 - Response: PCM-16 WAV at the model's sample rate (24 kHz); `X-Latency-Ms` includes queue and synthesis time.
-- `GET /api/voices`: available voice IDs.
-- `GET /health`: model readiness, model ID and device.
+- `GET /api/voices`: available voice IDs; requires bearer token.
+- `POST /api/tts`: requires bearer token.
+- `GET /health`: model readiness, model ID and device; public for Docker health checks.
+- `/docs`: Swagger UI; authorize using the bearer token.
 
 | Female voices | Male voices |
 | --- | --- |
@@ -101,4 +112,4 @@ Run the mocked API regression tests (no model download):
 uv run --group dev python -m unittest -v
 ```
 
-CORS permits all origins. The API has no authentication or rate limiting; keep it local or add those protections before exposing it publicly. This setup targets CPU inference; GPU execution requires a separate CUDA-compatible dependency and container configuration.
+CORS permits all origins, so browser callers must still provide the bearer token. The API has no rate limiting; keep it behind a firewall or reverse proxy when exposed publicly. Local non-Docker startup also requires `API_BEARER_TOKEN` to be set to a random value of at least 32 characters before running uvicorn. This setup targets CPU inference; GPU execution requires a separate CUDA-compatible dependency and container configuration.

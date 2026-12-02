@@ -37,6 +37,7 @@ VOICES = [
     "m_elderly_deep",
 ]
 SECRET_ERROR = "private model path C:/secret/weights; token=do-not-expose"
+TEST_TOKEN = "test-only-bearer-token-with-32-characters-minimum"
 
 
 class FakeTTS:
@@ -132,6 +133,7 @@ class ModelLoadingTests(unittest.TestCase):
     def test_startup_loads_in_threadpool_and_shutdown_clears_model(self):
         model = FakeTTS()
         with (
+            patch.dict(os.environ, {api_server.TOKEN_ENV: TEST_TOKEN}),
             patch.object(api_server.app.state, "tts", None, create=True),
             patch.object(api_server, "load_model", return_value=model) as loader,
             patch.object(
@@ -147,6 +149,7 @@ class ModelLoadingTests(unittest.TestCase):
     def test_startup_load_failure_propagates_without_fallback(self):
         failure = RuntimeError(SECRET_ERROR)
         with (
+            patch.dict(os.environ, {api_server.TOKEN_ENV: TEST_TOKEN}),
             patch.object(api_server.app.state, "tts", None, create=True),
             patch.object(api_server, "load_model", side_effect=failure) as loader,
         ):
@@ -162,12 +165,17 @@ class ReadyAPITests(unittest.TestCase):
     def setUp(self):
         stack = self.enterContext(ExitStack())
         self.model = FakeTTS()
+        stack.enter_context(patch.dict(os.environ, {api_server.TOKEN_ENV: TEST_TOKEN}))
         stack.enter_context(patch.object(api_server.app.state, "tts", None, create=True))
         self.loader = stack.enter_context(
             patch.object(api_server, "load_model", return_value=self.model)
         )
         self.client = stack.enter_context(
-            TestClient(api_server.app, raise_server_exceptions=False)
+            TestClient(
+                api_server.app,
+                raise_server_exceptions=False,
+                headers={"Authorization": f"Bearer {TEST_TOKEN}"},
+            )
         )
 
     def assert_wav(self, response, sample_rate=24000):
@@ -180,6 +188,18 @@ class ReadyAPITests(unittest.TestCase):
             self.assertEqual(audio.getcomptype(), "NONE")
             self.assertEqual(audio.getnframes(), 240)
             self.assertEqual(audio.readframes(240), bytes(240 * 2))
+
+    def test_protected_endpoints_reject_missing_or_invalid_tokens(self):
+        missing = self.client.get("/api/voices", headers={"Authorization": ""})
+        invalid = self.client.post(
+            "/api/tts",
+            headers={"Authorization": "Bearer incorrect-token"},
+            json={"text": "Hello"},
+        )
+        self.assertEqual(missing.status_code, 401)
+        self.assertEqual(invalid.status_code, 401)
+        self.assertEqual(invalid.headers["www-authenticate"], "Bearer")
+        self.model.synthesize.assert_not_called()
 
     def test_health_identifies_loaded_cpu_model(self):
         response = self.client.get("/health")
@@ -305,9 +325,27 @@ class ReadyAPITests(unittest.TestCase):
         self.assertNotIn("do-not-expose", response.text)
 
 
+class TokenConfigurationTests(unittest.TestCase):
+    def test_startup_rejects_missing_or_short_token_before_loading_model(self):
+        for token in (None, "too-short"):
+            with self.subTest(token=token):
+                environment = {} if token is None else {api_server.TOKEN_ENV: token}
+                with (
+                    patch.dict(os.environ, environment, clear=True),
+                    patch.object(api_server.app.state, "tts", None, create=True),
+                    patch.object(api_server, "load_model") as loader,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "API_BEARER_TOKEN"):
+                        with TestClient(api_server.app):
+                            self.fail("Startup must require a strong bearer token")
+                    loader.assert_not_called()
+                    self.assertIsNone(api_server.app.state.tts)
+
+
 class UnreadyAPITests(unittest.TestCase):
     def test_unready_endpoints_return_503_without_attempting_model_load(self):
         with (
+            patch.dict(os.environ, {api_server.TOKEN_ENV: TEST_TOKEN}),
             patch.object(api_server.app.state, "tts", None, create=True),
             patch.object(api_server, "load_model") as loader,
         ):
@@ -316,8 +354,8 @@ class UnreadyAPITests(unittest.TestCase):
             self.addCleanup(client.close)
             for method, path, kwargs in [
                 ("GET", "/health", {}),
-                ("GET", "/api/voices", {}),
-                ("POST", "/api/tts", {"json": {"text": "Hello"}}),
+                ("GET", "/api/voices", {"headers": {"Authorization": f"Bearer {TEST_TOKEN}"}}),
+                ("POST", "/api/tts", {"json": {"text": "Hello"}, "headers": {"Authorization": f"Bearer {TEST_TOKEN}"}}),
             ]:
                 with self.subTest(path=path):
                     response = client.request(method, path, **kwargs)

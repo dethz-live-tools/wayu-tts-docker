@@ -1,3 +1,4 @@
+import hmac
 import io
 import logging
 import os
@@ -8,14 +9,18 @@ from threading import Lock
 from typing import Literal
 
 import soundfile as sf
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 
 logger = logging.getLogger("uvicorn.error")
 MODEL_ID = "wayu-ai/wayu-paxa-tts-edge"
+TOKEN_ENV = "API_BEARER_TOKEN"
+TOKEN_MIN_LENGTH = 32
+bearer_scheme = HTTPBearer(auto_error=False)
 inference_lock = Lock()
 
 
@@ -34,8 +39,30 @@ def load_model():
     return ThaiTTS.from_pretrained(source, device="cpu")
 
 
+def get_configured_token() -> str:
+    token = os.environ.get(TOKEN_ENV, "")
+    if len(token) < TOKEN_MIN_LENGTH:
+        raise RuntimeError(f"{TOKEN_ENV} must be set to at least {TOKEN_MIN_LENGTH} characters")
+    return token
+
+
+async def require_bearer_token(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> None:
+    expected = os.environ.get(TOKEN_ENV, "")
+    if len(expected) < TOKEN_MIN_LENGTH:
+        raise HTTPException(status_code=503, detail="API authentication is not configured.")
+    if credentials is None or not hmac.compare_digest(credentials.credentials, expected):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing bearer token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    get_configured_token()
     app.state.tts = await run_in_threadpool(load_model)
     logger.info("Wayu-Paxa-TTS-Edge ready")
     try:
@@ -99,12 +126,12 @@ async def health():
     return {"status": "ok", "backend": "wayu", "model": MODEL_ID, "device": model.device}
 
 
-@app.get("/api/voices")
+@app.get("/api/voices", dependencies=[Depends(require_bearer_token)])
 async def voices():
     return {"voices": list(get_model().voices)}
 
 
-@app.post("/api/tts")
+@app.post("/api/tts", dependencies=[Depends(require_bearer_token)])
 async def tts_endpoint(req: TTSRequest):
     start = time.perf_counter()
     try:
@@ -134,7 +161,7 @@ async def index_page():
     <style>
         * { box-sizing: border-box; }
         body { font-family: sans-serif; max-width: 600px; margin: 50px auto; padding: 20px; background: #0f172a; color: #f8fafc; }
-        textarea, select { width: 100%; padding: 12px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: white; font-size: 16px; margin-top: 8px; }
+        textarea, select, input { width: 100%; padding: 12px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: white; font-size: 16px; margin-top: 8px; }
         textarea { height: 140px; }
         button { margin-top: 12px; padding: 12px 24px; background: #06b6d4; color: #0f172a; border: none; border-radius: 8px; font-weight: bold; cursor: pointer; font-size: 16px; }
         button:disabled { opacity: .5; cursor: wait; }
@@ -147,6 +174,8 @@ async def index_page():
     <p>พิมพ์คำ ➔ สร้างเสียงด้วย Wayu-Paxa-TTS-Edge บน CPU</p>
     <p>เสียงสังเคราะห์ AI · โมเดล CC-BY-NC-4.0 สำหรับการใช้งานที่ไม่ใช่เชิงพาณิชย์</p>
     <form id="tts-form">
+        <label for="api-token">Bearer token</label>
+        <input id="api-token" type="password" autocomplete="off" required placeholder="ใส่ API_BEARER_TOKEN จากไฟล์ .env">
         <label for="txt">ข้อความ</label>
         <textarea id="txt" required maxlength="5000">สวัสดีครับ ทดสอบยิงข้อความเข้า API แล้วได้เสียงพูดออกมาทันที</textarea>
         <label for="voice">เสียง Wayu</label>
@@ -180,7 +209,10 @@ async def index_page():
             try {
                 const res = await fetch('/api/tts', {
                     method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Authorization': 'Bearer ' + document.getElementById('api-token').value
+                    },
                     body: JSON.stringify({
                         text: document.getElementById('txt').value,
                         voice: document.getElementById('voice').value,
